@@ -1,6 +1,7 @@
 name: Build and Release
 permissions:
-  contents: write
+  # Only the existing tag-only publish job needs write permissions.
+  contents: read
 on:
   push:
     branches: [ "main" ]
@@ -57,6 +58,9 @@ jobs:
   build_ios_agents:
     runs-on: macos-latest
     timeout-minutes: 15
+    concurrency:
+      group: ${{ github.repository == 'fakepooh/mobilecli' && github.event_name == 'pull_request' && format('fork-apple-{0}-{1}', github.run_id, github.run_attempt) || format('ios-agents-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     steps:
     - uses: actions/checkout@v5
       with:
@@ -78,24 +82,48 @@ jobs:
     # Xcode 27 builds an agent that runs on iOS 27 devices
     runs-on: xcode-27
     timeout-minutes: 30
+    concurrency:
+      group: ${{ github.repository == 'fakepooh/mobilecli' && github.event_name == 'pull_request' && format('fork-apple-{0}-{1}', github.run_id, github.run_attempt) || format('devicekit-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     outputs:
       sha_runner_ipa: ${{ steps.checksums.outputs.sha_runner_ipa }}
       sha_sim_arm64: ${{ steps.checksums.outputs.sha_sim_arm64 }}
       sha_sim_x86_64: ${{ steps.checksums.outputs.sha_sim_x86_64 }}
+      fork_identity: ${{ steps.fork_identity.outputs.identity }}
+      fork_agent_version: ${{ steps.fork_identity.outputs.agent_version }}
+      fork_xcode: ${{ steps.fork_identity.outputs.xcode }}
     steps:
     - uses: actions/checkout@v5
       with:
         persist-credentials: false
 
+    - name: Pin fork PR source and simulator agent version
+      if: github.repository == 'fakepooh/mobilecli' && github.event_name == 'pull_request'
+      id: fork_identity
+      shell: bash
+      run: |
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(uname -m)" = arm64
+        xcode="$(xcodebuild -version | paste -sd ' ' -)"
+        [[ "$xcode" = 'Xcode 27.'* ]]
+        command -v xcbeautify
+        version="$(awk -F '"' '/^[[:space:]]*agentVersionIOS[[:space:]]*=/ {print $2}' internal/commands/agent.go)"
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        {
+          echo "identity=$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GITHUB_SHA:$(git rev-parse 'HEAD^{tree}')"
+          echo "agent_version=$version"
+          echo "xcode=$xcode"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Build unsigned IPA (real device)
       run: make -C agents/ios/devicekit ipa-unsigned
       env:
-        VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        VERSION: ${{ steps.fork_identity.outputs.agent_version || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
     - name: Build simulator zips (arm64 + x86_64)
       run: make -C agents/ios/devicekit sim-zip
       env:
-        VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        VERSION: ${{ steps.fork_identity.outputs.agent_version || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
     # these exact files go to the release, so mobilecli pins their hashes
     - name: Compute checksums
@@ -119,6 +147,10 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 15
     needs: [build_linux_agents, build_ios_agents]
+    # test waits for build_ios_agents, so this group has at most two eligible jobs.
+    concurrency:
+      group: ${{ github.repository == 'fakepooh/mobilecli' && github.event_name == 'pull_request' && format('fork-apple-{0}-{1}', github.run_id, github.run_attempt) || format('test-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     steps:
     - uses: actions/checkout@v5
       with:
@@ -201,6 +233,10 @@ jobs:
     permissions:
       contents: read
     needs: [build_linux_agents, build_ios_agents, build_devicekit]
+    outputs:
+      fork_identity: ${{ steps.fork_artifacts.outputs.identity }}
+      fork_linux_sha: ${{ steps.fork_artifacts.outputs.linux_sha }}
+      fork_darwin_sha: ${{ steps.fork_artifacts.outputs.darwin_sha }}
     steps:
     - uses: actions/checkout@v5
       with:
@@ -269,6 +305,21 @@ jobs:
         done
         ./mobilecli-linux-amd64 --version
 
+    - name: Record exact fork PR binary digests
+      if: github.repository == 'fakepooh/mobilecli' && github.event_name == 'pull_request'
+      id: fork_artifacts
+      shell: bash
+      run: |
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        linux="$(sha256sum mobilecli-linux-amd64 | cut -d' ' -f1)"
+        darwin="$(sha256sum mobilecli-darwin-arm64 | cut -d' ' -f1)"
+        [[ "$linux" =~ ^[0-9a-f]{64}$ && "$darwin" =~ ^[0-9a-f]{64}$ ]]
+        {
+          echo "identity=$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GITHUB_SHA:$(git rev-parse 'HEAD^{tree}')"
+          echo "linux_sha=$linux"
+          echo "darwin_sha=$darwin"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Upload macos build artifact
       uses: actions/upload-artifact@v7
       with:
@@ -300,6 +351,7 @@ jobs:
         overwrite: true
 
   e2e_test:
+    if: github.repository != 'fakepooh/mobilecli' || github.event_name != 'pull_request'
     runs-on: self-hosted
     timeout-minutes: 10
     needs: [build, build_devicekit]
@@ -362,6 +414,178 @@ jobs:
       env:
         MOBILECLI_HOME: ${{ runner.temp }}/mobilecli-home
       run: ./mobilecli daemon stop || true
+
+  fork_host_smoke:
+    name: Fork hosted smoke (server, daemon, launcher; no devices)
+    if: github.repository == 'fakepooh/mobilecli' && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    needs: [build]
+    env:
+      NODE_OPTIONS: --disable-warning=ExperimentalWarning
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@v5
+      with:
+        node-version: '24'
+    - uses: actions/download-artifact@v8
+      with:
+        name: linux-build
+    - name: Verify the exact same-run binary
+      shell: bash
+      env:
+        BUILD_IDENTITY: ${{ needs.build.outputs.fork_identity }}
+        BINARY_SHA: ${{ needs.build.outputs.fork_linux_sha }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$BUILD_IDENTITY" = "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GITHUB_SHA:$(git rev-parse 'HEAD^{tree}')"
+        [[ "$BINARY_SHA" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s  mobilecli-linux-amd64\n' "$BINARY_SHA" | sha256sum --check
+        mv mobilecli-linux-amd64 mobilecli
+        chmod +x mobilecli
+        export MOBILECLI_HOME="$RUNNER_TEMP/mobilecli-home"
+        echo "MOBILECLI_HOME=$MOBILECLI_HOME" >> "$GITHUB_ENV"
+        mkdir -p "$MOBILECLI_HOME"
+        ./mobilecli --version
+    - name: Run device-free Playwright projects
+      working-directory: test
+      shell: bash
+      run: |
+        npm ci --ignore-scripts
+        npx --no-install playwright test --project=server --project=daemon --project=launcher \
+          --grep-invert 'rpc methods against a live device' --reporter=json > "$RUNNER_TEMP/host-smoke.json"
+        jq -e '(.stats.skipped == 0 and .stats.unexpected == 0 and .stats.flaky == 0)
+          and ([.suites[] | recurse(.suites[]?) | .specs[]?.tests[]? |
+            select(.status == "expected") | .projectName] | unique == ["daemon","launcher","server"])' \
+          "$RUNNER_TEMP/host-smoke.json"
+    - name: Report coverage limits and stop daemon
+      if: always()
+      shell: bash
+      run: |
+        {
+          echo 'This is a device-free smoke, not full upstream E2E.'
+          echo 'Android emulator and physical Android: NOT RUN.'
+          echo 'Real iPhone / CoreDevice over Wi-Fi: NOT RUN; requires paired hardware acceptance.'
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [ -x ./mobilecli ]; then ./mobilecli daemon stop || true; fi
+
+  fork_ios_smoke:
+    name: Fork hosted smoke (iOS simulator; screenshot and DeviceKit UI)
+    if: github.repository == 'fakepooh/mobilecli' && github.event_name == 'pull_request'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    needs: [build, build_devicekit, test]
+    env:
+      NODE_OPTIONS: --disable-warning=ExperimentalWarning
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@v5
+      with:
+        node-version: '24'
+    - uses: actions/download-artifact@v8
+      with:
+        name: macos-build
+    - uses: actions/download-artifact@v8
+      with:
+        name: devicekit-ios
+        path: ${{ runner.temp }}/devicekit
+    - name: Verify both exact same-run artifacts and toolchain
+      shell: bash
+      env:
+        BUILD_IDENTITY: ${{ needs.build.outputs.fork_identity }}
+        DEVICEKIT_IDENTITY: ${{ needs.build_devicekit.outputs.fork_identity }}
+        BINARY_SHA: ${{ needs.build.outputs.fork_darwin_sha }}
+        SIM_SHA: ${{ needs.build_devicekit.outputs.sha_sim_arm64 }}
+        XCODE: ${{ needs.build_devicekit.outputs.fork_xcode }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        identity="$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GITHUB_SHA:$(git rev-parse 'HEAD^{tree}')"
+        test "$identity" = "$BUILD_IDENTITY"
+        test "$identity" = "$DEVICEKIT_IDENTITY"
+        test "$(uname -m)" = arm64
+        [[ "$XCODE" = 'Xcode 27.'* ]]
+        test "$(xcodebuild -version | paste -sd ' ' -)" = "$XCODE"
+        [[ "$BINARY_SHA" =~ ^[0-9a-f]{64}$ && "$SIM_SHA" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s  mobilecli-darwin-arm64\n' "$BINARY_SHA" | shasum -a 256 -c
+        printf '%s  %s/devicekit/devicekit-ios-Sim-arm64.zip\n' "$SIM_SHA" "$RUNNER_TEMP" | shasum -a 256 -c
+        mv mobilecli-darwin-arm64 mobilecli
+        chmod +x mobilecli
+        export MOBILECLI_HOME="$RUNNER_TEMP/mobilecli-home"
+        echo "MOBILECLI_HOME=$MOBILECLI_HOME" >> "$GITHUB_ENV"
+        mkdir -p "$MOBILECLI_HOME"
+        ./mobilecli --version
+    - name: Boot a fresh simulator from the selected iOS 27 SDK
+      id: boot
+      shell: bash
+      run: |
+        sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+        [[ "$sdk" = 27.* ]]
+        runtime="$(xcrun simctl list runtimes -j | jq -er --arg sdk "$sdk" '
+          [.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-27-"))
+            and (.version == $sdk or (.version | startswith($sdk + "."))))] |
+          if length == 1 then .[0].identifier else error("expected one available SDK-matching iOS 27 runtime") end')"
+        udid="$(xcrun simctl create "mobilecli-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+          com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")"
+        echo "udid=$udid" >> "$GITHUB_OUTPUT"
+        xcrun simctl bootstatus "$udid" -b
+        ./mobilecli devices --platform ios --type simulator | jq -e --arg udid "$udid" '
+          .status == "ok" and (.data.devices | length) == 1 and .data.devices[0].id == $udid'
+    - name: Preinstall and verify the exact DeviceKit simulator runner
+      shell: bash
+      env:
+        SIMULATOR: ${{ steps.boot.outputs.udid }}
+        AGENT_VERSION: ${{ needs.build_devicekit.outputs.fork_agent_version }}
+      run: |
+        [[ "$AGENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        unzip -q "$RUNNER_TEMP/devicekit/devicekit-ios-Sim-arm64.zip" -d "$RUNNER_TEMP/devicekit/app"
+        app="$RUNNER_TEMP/devicekit/app/devicekit-iosUITests-Runner.app"
+        bundle=com.mobilenext.devicekit-iosUITests.xctrunner
+        executable="$(plutil -extract CFBundleExecutable raw -o - "$app/Info.plist")"
+        [[ "$executable" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]]
+        test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" = "$bundle"
+        test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")" = "$AGENT_VERSION"
+        xcrun simctl install "$SIMULATOR" "$app"
+        installed="$(xcrun simctl get_app_container "$SIMULATOR" "$bundle" app)"
+        cmp "$app/$executable" "$installed/$executable"
+        # Check status before the suite's agent install can try a fallback download.
+        ./mobilecli agent status --device "$SIMULATOR" | jq -e --arg version "$AGENT_VERSION" --arg bundle "$bundle" '
+          .status == "ok" and .data.agent.version == $version and .data.agent.bundleId == $bundle'
+    - name: Require actual screenshot and DeviceKit UI execution
+      working-directory: test
+      shell: bash
+      env:
+        SIMULATOR: ${{ steps.boot.outputs.udid }}
+      run: |
+        npm ci --ignore-scripts
+        npx --no-install playwright test --project=simulator \
+          --grep 'should take screenshot$|should dump UI source in raw format$' \
+          --reporter=json > "$RUNNER_TEMP/ios-smoke.json"
+        jq -e '.stats.expected == 2 and .stats.skipped == 0 and .stats.unexpected == 0 and .stats.flaky == 0' \
+          "$RUNNER_TEMP/ios-smoke.json"
+        app="$RUNNER_TEMP/devicekit/app/devicekit-iosUITests-Runner.app"
+        executable="$(plutil -extract CFBundleExecutable raw -o - "$app/Info.plist")"
+        installed="$(xcrun simctl get_app_container "$SIMULATOR" com.mobilenext.devicekit-iosUITests.xctrunner app)"
+        cmp "$app/$executable" "$installed/$executable"
+    - name: Stop daemon and delete this job's simulator
+      if: always()
+      shell: bash
+      env:
+        SIMULATOR: ${{ steps.boot.outputs.udid }}
+      run: |
+        echo 'iOS simulator: screenshot and DeviceKit UI smoke only. Physical iPhone / Wi-Fi: NOT RUN.' >> "$GITHUB_STEP_SUMMARY"
+        if [ -x ./mobilecli ]; then ./mobilecli daemon stop || true; fi
+        if [ -n "$SIMULATOR" ]; then
+          xcrun simctl shutdown "$SIMULATOR" || true
+          xcrun simctl delete "$SIMULATOR"
+        fi
 
   publish:
     if: github.ref_type == 'tag'
