@@ -582,12 +582,17 @@ jobs:
       run: |
         sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
         [[ "$sdk" = 27.* ]]
-        runtime="$(xcrun simctl list runtimes -j | jq -er --arg sdk "$sdk" '
+        # Prefer iPhone 17, but the hosted iOS 27.1 runtime only supports iPhone Duo.
+        target="$(xcrun simctl list runtimes -j | jq -er --arg sdk "$sdk" '
           [.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-27-"))
             and (.version == $sdk or (.version | startswith($sdk + "."))))] |
-          if length == 1 then .[0].identifier else error("expected one available SDK-matching iOS 27 runtime") end')"
-        udid="$(xcrun simctl create "mobilecli-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-          com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")"
+          if length == 1 then .[0] else error("expected one available SDK-matching iOS 27 runtime") end |
+          [.supportedDeviceTypes[].identifier | select(startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-"))] as $phones |
+          ($phones | map(select(endswith(".iPhone-17"))) | first) as $preferred |
+          [.identifier, ($preferred // $phones[0] // error("no compatible iPhone for iOS " + $sdk))] | @tsv')"
+        IFS=$'\t' read -r runtime device_type <<< "$target"
+        echo "Creating $device_type on $runtime"
+        udid="$(xcrun simctl create "mobilecli-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$device_type" "$runtime")"
         echo "udid=$udid" >> "$GITHUB_OUTPUT"
         xcrun simctl bootstatus "$udid" -b
         ./mobilecli devices --platform ios --type simulator | jq -e --arg udid "$udid" '
