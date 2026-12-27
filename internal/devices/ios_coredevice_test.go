@@ -1,12 +1,15 @@
 package devices
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +22,7 @@ import (
 	"time"
 
 	"github.com/mobile-next/mobilecli/internal/devices/devicekit"
+	"github.com/mobile-next/mobilecli/internal/utils"
 	"howett.net/plist"
 )
 
@@ -93,6 +97,67 @@ func TestParseDevicectlOutputReturnsDevicectlError(t *testing.T) {
 	}
 }
 
+func TestDevicectlRedactsOverlappingValues(t *testing.T) {
+	const env = `{"A":"alpha","B":"alpha-middle-omega","C":"omega","D":"a\"b","EMPTY":""}`
+	for _, echo := range []string{env, "alpha", "alpha-middle-omega", "omega", `a"b`, `a\"b`} {
+		if got := redactDevicectlDetail("echo: "+echo, env); got != "echo: [redacted]" {
+			t.Errorf("unexpected redaction %q", got)
+		}
+	}
+}
+
+func TestCoreDeviceLaunchDiagnostics(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX xcrun stub")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	const stub = `#!/bin/sh
+printf '%s\n' "$@" > "$ARGS_FILE"
+printf '%s' "$OUTPUT"
+printf 'launch failed: %s\n' "$*" >&2
+exit "$STATUS"
+`
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(dir, "args")
+	t.Setenv("ARGS_FILE", argsFile)
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	defer utils.SetVerbose(utils.IsVerbose())
+	log.SetOutput(&logs)
+	utils.SetVerbose(true)
+
+	const failure = `{"info":{"outcome":"failed"},"error":{"userInfo":{"NSLocalizedDescription":{"string":"device locked: sample-value"}}}}`
+	for _, tc := range []struct{ status, output, reason string }{
+		{"1", failure, "device locked"},
+		{"0", failure, "device locked"},
+		{"1", "", "launch failed"},
+	} {
+		t.Setenv("OUTPUT", tc.output)
+		t.Setenv("STATUS", tc.status)
+		logs.Reset()
+		d := &IOSDevice{Udid: "phone"}
+		opts := LaunchOptions{Env: map[string]string{"DEMO": "sample-value"}, Arguments: []string{"-flag"}}
+		err := d.launchAppOverCoreDevice("example.app", opts)
+		if err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Fatalf("want %q in error, got %v", tc.reason, err)
+		}
+		var exit *exec.ExitError
+		if tc.status != "0" && !errors.As(err, &exit) {
+			t.Fatalf("missing process error: %v", err)
+		}
+		if !strings.Contains(logs.String(), "device process launch") || strings.Contains(logs.String()+err.Error(), "sample-value") {
+			t.Fatalf("unexpected diagnostics: %s / %v", logs.String(), err)
+		}
+		args, err := os.ReadFile(argsFile)
+		if err != nil || !strings.Contains(string(args), "--environment-variables\n{\"DEMO\":\"sample-value\"}\nexample.app\n--json-output\n-\n-q\n--\n-flag\n") {
+			t.Fatalf("xcrun received %q: %v", args, err)
+		}
+	}
+}
+
 func TestCoreDevicesToUse(t *testing.T) {
 	found := []coreDevice{{UDID: "usb"}, {UDID: "wifi"}}
 	onUSB := map[string]bool{"usb": true}
@@ -144,6 +209,38 @@ func TestAppProcessIDPicksTheMainExecutable(t *testing.T) {
 	}
 }
 
+func TestSaveIOSAgentRunnerOnlyOnMacOS(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MOBILECLI_HOME", home)
+	ipa := filepath.Join(home, "runner.ipa")
+	if runtime.GOOS != "darwin" {
+		// USB installation must not need ditto, or even open the IPA here.
+		t.Setenv("PATH", home)
+		if err := SaveIOSAgentRunner("phone", ipa); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	var data bytes.Buffer
+	z := zip.NewWriter(&data)
+	if _, err := z.Create("Payload/Runner.app/Info.plist"); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ipa, data.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveIOSAgentRunner("phone", ipa); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "agents", "ios", "phone", "Runner.app", "Info.plist")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDevicekitXctestrun(t *testing.T) {
 	data, err := devicekitXctestrun("/agents/ios/X/devicekit-iosUITests-Runner.app", "team.com.mobilenext.devicekit-iosUITests.xctrunner")
 	if err != nil {
@@ -158,6 +255,78 @@ func TestDevicekitXctestrun(t *testing.T) {
 		target["TestBundlePath"] != "__TESTHOST__/PlugIns/devicekit-iosUITests.xctest" ||
 		target["IsUITestBundle"] != true || target["TestTimeoutsEnabled"] != false {
 		t.Fatalf("got %+v", target)
+	}
+}
+
+func TestCoreDeviceCleanupWaitsForRunnerExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses cat as a stand-in for xcodebuild")
+	}
+	shutdown := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		shutdown <- struct{}{}
+	}))
+	defer server.Close()
+	d := newCoreDeviceIOSDevice(coreDevice{UDID: "phone"})
+	d.deviceKitClient = devicekit.NewDeviceKitClient(server.URL)
+	cmd := exec.CommandContext(t.Context(), "cat")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = input.Close() }()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d.coreDevice.trackRunner(cmd)
+
+	done := make(chan error, 2)
+	go func() { done <- d.Cleanup() }()
+	select {
+	case <-shutdown:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not receive shutdown")
+	}
+	go func() { done <- d.Cleanup() }()
+	select {
+	case <-done:
+		t.Fatal("cleanup returned before the runner exited")
+	case <-time.After(100 * time.Millisecond):
+	}
+	_ = input.Close()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("cleanup did not finish")
+		}
+	}
+	if len(shutdown) != 0 {
+		t.Fatal("more than one shutdown request")
+	}
+	if err := d.StartAgent(StartAgentConfig{}); err == nil || !strings.Contains(err.Error(), "released") {
+		t.Fatalf("released device attempted to start another agent: %v", err)
+	}
+}
+
+func TestDeviceKitReadDuringTunnelChange(t *testing.T) {
+	d := realIPhoneWithNoKeyboardShowing(t)
+	next := deviceKitReportingNoKeyboard(t)
+	done := make(chan struct{})
+	go func() {
+		// Mirror useDeviceKitAt without binding a fixed port on the test host.
+		d.mu.Lock()
+		d.deviceKitClient = next
+		d.mu.Unlock()
+		close(done)
+	}()
+	visible, err := d.IsKeyboardVisible()
+	<-done
+	if err != nil || visible {
+		t.Fatalf("keyboard visible = %v, error = %v", visible, err)
 	}
 }
 
